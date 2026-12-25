@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import importlib
 import logging
+import os
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import voluptuous as vol
-from homeassistant import config_entries, exceptions
-from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant import config_entries
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_PORT,
+    MAJOR_VERSION as HA_MAJOR_VERSION,
+    MINOR_VERSION as HA_MINOR_VERSION,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
@@ -23,25 +31,51 @@ from .battery_profile_storage import (
     replace_profile as _replace_profile,
     usable_profiles as _usable_profiles,
 )
+from .connection import (
+    ConnectionConfig,
+    ConnectionConfigError,
+    NetworkConnection,
+    SerialConnection,
+    connection_from_entry_data,
+    entry_data_with_connection,
+    normalize_serial_settings,
+)
 from .const import (
     CONF_ADVANCED_SETTINGS,
     CONF_BATTERY_PROFILES,
+    CONF_CONNECTION_TYPE,
     CONF_DEVICE_KEY,
     CONF_DEVICE_KEY_SOURCE,
+    CONF_SERIAL_BAUDRATE,
+    CONF_SERIAL_BYTESIZE,
+    CONF_SERIAL_FLOW_CONTROL,
+    CONF_SERIAL_PARITY,
+    CONF_SERIAL_PORT,
+    CONF_SERIAL_STOPBITS,
+    CONNECTION_TYPE_NETWORK,
+    CONNECTION_TYPE_SERIAL,
     DEFAULT_ADVANCED_SETTINGS,
+    DEFAULT_SERIAL_BAUDRATE,
+    DEFAULT_SERIAL_BYTESIZE,
+    DEFAULT_SERIAL_FLOW_CONTROL,
+    DEFAULT_SERIAL_PARITY,
+    DEFAULT_SERIAL_STOPBITS,
     DOMAIN,
     PROFILE_FIELD_ORDER,
     PROFILE_FIELD_TO_QPIRI_PARAM,
     PROFILE_NAME_MAX_LENGTH,
+    SERIAL_FLOW_CONTROL_OPTIONS,
+    SERIAL_PARITY_OPTIONS,
 )
-from .hub import Hub, generate_device_key, normalize_serial
+from .hub import Hub, LinkCheck, LinkCheckFailure, generate_device_key
+from .inverter.inverterclient import fits_poll_budget
 from .number import VOLTAGE_SETTINGS
 from .select import CURRENT_SETTINGS
 
 _LOGGER = logging.getLogger(__name__)
 
-# Host/port only — shared by reconfigure so flipping the address never
-# offers (or silently resets) the advanced-settings option.
+# Network fields, also used by Reconfigure. Reconfigure does not offer the advanced
+# settings option, so it cannot reset it.
 CONNECTION_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_HOST): str,
@@ -54,13 +88,30 @@ CONNECTION_SCHEMA = vol.Schema(
 # Initial setup also surfaces the advanced-settings gate so first-time
 # users see that the riskier controls exist. Same key and default as the
 # options flow; the chosen value is stored in entry.options.
-USER_DATA_SCHEMA = CONNECTION_SCHEMA.extend(
-    {
-        vol.Required(
-            CONF_ADVANCED_SETTINGS, default=DEFAULT_ADVANCED_SETTINGS
-        ): bool,
-    }
+ADVANCED_FIELD = {
+    vol.Required(CONF_ADVANCED_SETTINGS, default=DEFAULT_ADVANCED_SETTINGS): bool,
+}
+
+# The first release that ships the serial library with Home Assistant.
+SERIAL_MIN_HA_VERSION = (2026, 5)
+
+BAUDRATE_CHOICES = (
+    "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200",
 )
+# The Linux driver does not accept 1.5 stop bits, so it is not offered.
+STOPBITS_CHOICES = ("1", "2")
+
+_NETWORK_OPEN_ERRORS = {
+    "dns": "dns_failed",
+    "timeout": "connect_timeout",
+}
+_SERIAL_OPEN_ERRORS = {
+    "missing": "serial_port_missing",
+    "busy": "serial_port_busy",
+    "permission": "serial_permission_denied",
+    "unsupported": "serial_settings_unsupported",
+    "invalid": "serial_settings_unsupported",
+}
 
 
 def normalize_host(raw: str) -> str:
@@ -72,140 +123,521 @@ def normalize_host(raw: str) -> str:
     return host
 
 
-async def validate_input(
-    hass: HomeAssistant, data: dict, *, resolve_device_key: bool = False
-) -> dict[str, Any]:
-    """Validate host/port and confirm the gateway answers.
-
-    `resolve_device_key` is only requested for a fresh add - reconfiguring
-    an existing entry changes the address, never the identity.
-    """
+def _network_from_input(
+    user_input: dict[str, Any],
+) -> tuple[NetworkConnection | None, dict[str, str]]:
     try:
-        host = normalize_host(data[CONF_HOST])
-    except ValueError as err:
-        raise InvalidHost from err
+        host = normalize_host(user_input[CONF_HOST])
+    except ValueError:
+        return None, {CONF_HOST: "invalid_host"}
+    return NetworkConnection(host, user_input[CONF_PORT]), {}
 
-    port = data[CONF_PORT]
 
-    hub = Hub(hass, host, port)
+def _serial_from_input(
+    user_input: dict[str, Any],
+) -> tuple[SerialConnection | None, dict[str, str]]:
     try:
-        if not await hub.test_connection():
-            raise CannotConnect
+        connection = normalize_serial_settings(
+            {**user_input, CONF_SERIAL_BYTESIZE: DEFAULT_SERIAL_BYTESIZE}
+        )
+    except ConnectionConfigError as err:
+        if err.field == CONF_SERIAL_PORT:
+            url = "://" in str(user_input.get(CONF_SERIAL_PORT))
+            key = "serial_url_not_supported" if url else "invalid_serial_port"
+            return None, {CONF_SERIAL_PORT: key}
+        if err.field == CONF_SERIAL_BAUDRATE:
+            return None, {CONF_SERIAL_BAUDRATE: "invalid_baudrate"}
+        return None, {"base": "serial_settings_unsupported"}
+    if not fits_poll_budget(connection):
+        return None, {CONF_SERIAL_BAUDRATE: "serial_settings_too_slow"}
+    return connection, {}
 
-        result: dict[str, Any] = {"title": host}
-        if resolve_device_key:
-            serial = await hub.async_run(hub.inverter_client.get_serial)
-            device_key = normalize_serial(serial)
-            if device_key:
-                result["device_key"] = device_key
-                result["device_key_source"] = "qid"
-            else:
-                result["device_key"] = generate_device_key()
-                result["device_key_source"] = "generated"
+
+def _link_error(connection: ConnectionConfig, check: LinkCheck) -> str:
+    if check.failure is not LinkCheckFailure.OPEN_FAILED:
+        return "no_valid_inverter_response"
+    errors = (
+        _SERIAL_OPEN_ERRORS
+        if isinstance(connection, SerialConnection)
+        else _NETWORK_OPEN_ERRORS
+    )
+    return errors.get(check.open_reason, "cannot_connect")
+
+
+async def _async_check_new_link(
+    hass: HomeAssistant, connection: ConnectionConfig
+) -> LinkCheck:
+    """Test a connection that no entry is using yet."""
+    hub = Hub(hass, connection)
+    try:
+        return await hub.async_check_inverter()
     finally:
         await hub.async_close()
 
-    return result
+
+def _real_port(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+async def _async_same_port(hass: HomeAssistant, first: str, second: str) -> bool:
+    """True if both paths lead to the same device, following symlinks."""
+    if first == second:
+        return True
+    return await hass.async_add_executor_job(
+        lambda: _real_port(first) == _real_port(second)
+    )
+
+
+def _same_address(first: NetworkConnection, second: NetworkConnection) -> bool:
+    return first.port == second.port and first.host.casefold() == second.host.casefold()
+
+
+async def _async_on_link(
+    hass: HomeAssistant, connection: ConnectionConfig, link: ConnectionConfig
+) -> ConnectionConfig | None:
+    """Return `connection` with the port or address written as in `link`.
+
+    Returns None if the two lead to different places.
+    """
+    if isinstance(link, NetworkConnection):
+        if isinstance(connection, NetworkConnection) and _same_address(connection, link):
+            return link
+        return None
+    if isinstance(connection, SerialConnection) and await _async_same_port(
+        hass, connection.port, link.port
+    ):
+        return replace(connection, port=link.port)
+    return None
+
+
+def _address_in_use(hass: HomeAssistant, connection: NetworkConnection) -> bool:
+    """True if an entry of this integration is set to use the address."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        try:
+            other = connection_from_entry_data(entry.data)
+        except ConnectionConfigError:
+            continue
+        if isinstance(other, NetworkConnection) and _same_address(connection, other):
+            return True
+    return False
+
+
+async def _async_port_in_use(
+    hass: HomeAssistant, path: str, *, ignore_entry_id: str | None = None
+) -> bool:
+    """True if another entry of this integration is set to use the port."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.entry_id == ignore_entry_id:
+            continue
+        if entry.data.get(CONF_CONNECTION_TYPE) != CONNECTION_TYPE_SERIAL:
+            continue
+        other = entry.data.get(CONF_SERIAL_PORT)
+        if isinstance(other, str) and await _async_same_port(hass, path, other):
+            return True
+    return False
+
+
+def _serial_library_loads() -> bool:
+    # Imported here so that network setups never load the serial code.
+    from .inverter import serial_port
+
+    return serial_port.is_available()
+
+
+async def _async_serial_supported(hass: HomeAssistant) -> bool:
+    if (HA_MAJOR_VERSION, HA_MINOR_VERSION) < SERIAL_MIN_HA_VERSION:
+        return False
+    return await hass.async_add_import_executor_job(_serial_library_loads)
+
+
+def _list_ports() -> list:
+    from .inverter import serial_port
+
+    return serial_port.list_ports()
+
+
+def _port_choices(ports, usb) -> list[selector.SelectOptionDict]:
+    """List a label and a stable path for every port found. Blocking."""
+    choices: dict[str, str] = {}
+    for port in ports:
+        device = str(port.device)
+        path = device
+        if usb is not None:
+            try:
+                path = usb.get_serial_by_id(device)
+            except Exception:  # noqa: BLE001 - the plain path works too
+                _LOGGER.debug("No stable path for %s", device, exc_info=True)
+        name = " ".join(
+            text
+            for text in (
+                getattr(port, "manufacturer", None),
+                getattr(port, "product", None) or getattr(port, "description", None),
+            )
+            if text
+        )
+        choices[path] = f"{name} ({device})" if name else device
+    return [
+        selector.SelectOptionDict(value=path, label=label)
+        for path, label in choices.items()
+    ]
+
+
+async def _async_port_choices(hass: HomeAssistant) -> list[selector.SelectOptionDict]:
+    """Ports to offer. Empty on failure, as the path can still be typed."""
+    usb = None
+    try:
+        usb = await hass.async_add_import_executor_job(
+            importlib.import_module, "homeassistant.components.usb"
+        )
+    except Exception:  # noqa: BLE001 - usb may fail to import on a healthy system
+        _LOGGER.debug("The usb integration cannot be imported", exc_info=True)
+
+    ports = None
+    if usb is not None and "usb" in hass.config.components:
+        try:
+            ports = await usb.async_scan_serial_ports(hass)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Port scan by the usb integration failed", exc_info=True)
+
+    try:
+        if ports is None:
+            ports = await hass.async_add_executor_job(_list_ports)
+        return await hass.async_add_executor_job(_port_choices, ports, usb)
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Could not list serial ports", exc_info=True)
+        return []
+
+
+def _dropdown(options, **kwargs) -> selector.SelectSelector:
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=list(options),
+            mode=selector.SelectSelectorMode.DROPDOWN,
+            **kwargs,
+        )
+    )
+
+
+def _type_schema(default: str) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(CONF_CONNECTION_TYPE, default=default): _dropdown(
+                (CONNECTION_TYPE_NETWORK, CONNECTION_TYPE_SERIAL),
+                translation_key="connection_type",
+            )
+        }
+    )
+
+
+def _serial_schema(
+    ports: list[selector.SelectOptionDict], stopbits: str | None = None
+) -> vol.Schema:
+    """`stopbits` is a stored value. List it even if it is not normally offered."""
+    stopbits_choices = list(STOPBITS_CHOICES)
+    if stopbits and stopbits not in stopbits_choices:
+        stopbits_choices.append(stopbits)
+    return vol.Schema(
+        {
+            vol.Required(CONF_SERIAL_PORT): _dropdown(ports, custom_value=True),
+            vol.Required(
+                CONF_SERIAL_BAUDRATE, default=str(DEFAULT_SERIAL_BAUDRATE)
+            ): _dropdown(BAUDRATE_CHOICES, custom_value=True),
+            vol.Required(CONF_SERIAL_PARITY, default=DEFAULT_SERIAL_PARITY): _dropdown(
+                SERIAL_PARITY_OPTIONS, translation_key="serial_parity"
+            ),
+            vol.Required(
+                CONF_SERIAL_STOPBITS, default=DEFAULT_SERIAL_STOPBITS
+            ): _dropdown(stopbits_choices),
+            vol.Required(
+                CONF_SERIAL_FLOW_CONTROL, default=DEFAULT_SERIAL_FLOW_CONTROL
+            ): _dropdown(
+                SERIAL_FLOW_CONTROL_OPTIONS, translation_key="serial_flow_control"
+            ),
+        }
+    )
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Inverter Xpert King."""
+    """Handle a config flow for Inverter Xpert King.
+
+    A connection is tested before it is saved. If the test fails, nothing is stored or
+    reloaded.
+    """
 
     VERSION = 2
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
+    MINOR_VERSION = 2
+
+    def __init__(self) -> None:
+        # Tested settings waiting for the user to confirm the identity.
+        self._tested: ConnectionConfig | None = None
+        self._new_data: dict[str, Any] = {}
+        # A running hub that released its port until the entry reloads.
+        self._held_hub: Hub | None = None
+
+    # --- Initial setup ----------------------------------------------------
 
     async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
+        if user_input is not None:
+            if user_input[CONF_CONNECTION_TYPE] == CONNECTION_TYPE_SERIAL:
+                return await self.async_step_serial()
+            return await self.async_step_network()
+        return self.async_show_form(
+            step_id="user", data_schema=_type_schema(CONNECTION_TYPE_NETWORK)
+        )
+
+    async def async_step_network(self, user_input=None):
         errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                info = await validate_input(self.hass, user_input, resolve_device_key=True)
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            except InvalidHost:
-                errors[CONF_HOST] = "invalid_host"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-            else:
-                # Outside the try block: this can itself raise AbortFlow, which
-                # must propagate to the flow manager rather than be reported as
-                # a plain validation error.
-                await self.async_set_unique_id(info["device_key"])
-                self._abort_if_unique_id_configured(
-                    updates={CONF_HOST: info["title"], CONF_PORT: user_input[CONF_PORT]}
-                )
-                # Persist stripped host so the entry matches what we validated.
-                # The checkbox also goes into data: that field is guaranteed
-                # at create time on every supported HA. Setup copies it into
-                # options (the single source of truth for the gate) before
-                # platforms run, so the choice is honoured on first load even
-                # if the options= kwarg on create_entry is ignored.
-                advanced = user_input.get(
-                    CONF_ADVANCED_SETTINGS, DEFAULT_ADVANCED_SETTINGS
-                )
-                entry_data = {
-                    CONF_HOST: info["title"],
-                    CONF_PORT: user_input[CONF_PORT],
-                    CONF_DEVICE_KEY: info["device_key"],
-                    CONF_DEVICE_KEY_SOURCE: info["device_key_source"],
-                    CONF_ADVANCED_SETTINGS: advanced,
-                }
-                return self.async_create_entry(
-                    title=info["title"],
-                    data=entry_data,
-                    options={CONF_ADVANCED_SETTINGS: advanced},
-                )
-
-        schema = USER_DATA_SCHEMA
-        if user_input is not None:
-            schema = self.add_suggested_values_to_schema(USER_DATA_SCHEMA, user_input)
+            connection, errors = _network_from_input(user_input)
+            if not errors:
+                # Testing it would open a second connection to the same gateway.
+                if _address_in_use(self.hass, connection):
+                    return self.async_abort(reason="already_configured")
+                result, errors = await self._async_add(connection, user_input)
+                if result is not None:
+                    return result
+        schema = CONNECTION_SCHEMA.extend(ADVANCED_FIELD)
         return self.async_show_form(
-            step_id="user", data_schema=schema, errors=errors
+            step_id="network",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors,
         )
+
+    async def async_step_serial(self, user_input=None):
+        if not await _async_serial_supported(self.hass):
+            return self._show_serial_unsupported("serial")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            connection, errors = _serial_from_input(user_input)
+            if not errors and await _async_port_in_use(self.hass, connection.port):
+                errors = {CONF_SERIAL_PORT: "serial_port_in_use"}
+            if not errors:
+                result, errors = await self._async_add(connection, user_input)
+                if result is not None:
+                    return result
+        ports = await _async_port_choices(self.hass)
+        if user_input is None and not ports:
+            # Only a hint: a typed path is still accepted.
+            errors = {CONF_SERIAL_PORT: "no_serial_ports"}
+        schema = _serial_schema(ports).extend(ADVANCED_FIELD)
+        return self.async_show_form(
+            step_id="serial",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors,
+        )
+
+    def _show_serial_unsupported(self, step_id: str):
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=vol.Schema({}),
+            errors={"base": "serial_requires_newer_ha"},
+        )
+
+    async def _async_add(self, connection: ConnectionConfig, user_input):
+        """Test new settings. Returns (flow result, None) or (None, errors)."""
+        try:
+            check = await _async_check_new_link(self.hass, connection)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception")
+            return None, {"base": "unknown"}
+        if not check.ok:
+            return None, {"base": _link_error(connection, check)}
+
+        self._tested = connection
+        self._new_data = {
+            CONF_DEVICE_KEY: check.serial or generate_device_key(),
+            CONF_DEVICE_KEY_SOURCE: "qid" if check.serial else "generated",
+            # The checkbox is also stored in data, which every supported HA version
+            # saves when the entry is created. Setup copies it into options before the
+            # platforms load, so it applies on first load even if create_entry ignores
+            # options=. The integration reads it from options.
+            CONF_ADVANCED_SETTINGS: user_input.get(
+                CONF_ADVANCED_SETTINGS, DEFAULT_ADVANCED_SETTINGS
+            ),
+        }
+        await self.async_set_unique_id(self._new_data[CONF_DEVICE_KEY])
+        # Leave the existing entry unchanged. Its address changes only through
+        # Reconfigure.
+        self._abort_if_unique_id_configured()
+        if not check.serial:
+            return await self.async_step_confirm_identity(), None
+        return self._create_entry(), None
+
+    async def async_step_confirm_identity(self, user_input=None):
+        """Tell the user what a missing serial number means."""
+        if user_input is not None:
+            return self._create_entry()
+        return self.async_show_form(
+            step_id="confirm_identity", data_schema=vol.Schema({})
+        )
+
+    def _create_entry(self):
+        connection = self._tested
+        title = (
+            connection.host
+            if isinstance(connection, NetworkConnection)
+            else connection.port
+        )
+        return self.async_create_entry(
+            title=title,
+            data=entry_data_with_connection(self._new_data, connection),
+            options={CONF_ADVANCED_SETTINGS: self._new_data[CONF_ADVANCED_SETTINGS]},
+        )
+
+    # --- Reconfigure ------------------------------------------------------
+
+    def _reconfigured_entry(self) -> config_entries.ConfigEntry:
+        # HA puts the entry_id in the flow context.
+        return self.hass.config_entries.async_get_entry(self.context["entry_id"])
 
     async def async_step_reconfigure(self, user_input=None):
-        """Update the gateway address of an existing entry.
+        """Choose how an existing inverter is connected from now on.
 
-        Only host/port change here - identity (device_key) is set once at
-        setup or migration and is not re-derived from a reconfigure.
-
-        Looks the entry up by the entry_id HA puts in the flow context
-        instead of the newer `_get_reconfigure_entry()` helper, so this
-        flow only needs the reconfigure step itself (present since the
-        feature was introduced), not that later convenience wrapper.
+        Only the connection changes here. The identity (device_key) is set at
+        setup or migration and is not read again.
         """
+        entry = self._reconfigured_entry()
         errors: dict[str, str] = {}
-        reconfigure_entry = self.hass.config_entries.async_get_entry(
-            self.context["entry_id"]
+        if user_input is not None:
+            if user_input[CONF_CONNECTION_TYPE] != CONNECTION_TYPE_SERIAL:
+                return await self.async_step_reconfigure_network()
+            # An entry that is still identified by its address has to stay on the
+            # network until that is resolved.
+            if entry.version >= 2:
+                return await self.async_step_reconfigure_serial()
+            errors = {"base": "identity_migration_pending"}
+        current = entry.data.get(CONF_CONNECTION_TYPE, CONNECTION_TYPE_NETWORK)
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=_type_schema(current), errors=errors
         )
 
+    async def async_step_reconfigure_network(self, user_input=None):
+        entry = self._reconfigured_entry()
+        errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                info = await validate_input(self.hass, user_input)
-                return self.async_update_reload_and_abort(
-                    reconfigure_entry,
-                    data={
-                        **reconfigure_entry.data,
-                        CONF_HOST: info["title"],
-                        CONF_PORT: user_input[CONF_PORT],
-                    },
-                )
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            except InvalidHost:
-                errors[CONF_HOST] = "invalid_host"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-
+            connection, errors = _network_from_input(user_input)
+            if not errors:
+                result, errors = await self._async_change(entry, connection)
+                if result is not None:
+                    return result
         return self.async_show_form(
-            step_id="reconfigure",
+            step_id="reconfigure_network",
             data_schema=self.add_suggested_values_to_schema(
-                CONNECTION_SCHEMA, reconfigure_entry.data
+                CONNECTION_SCHEMA, user_input or entry.data
             ),
             errors=errors,
         )
+
+    async def async_step_reconfigure_serial(self, user_input=None):
+        entry = self._reconfigured_entry()
+        if not await _async_serial_supported(self.hass):
+            return self._show_serial_unsupported("reconfigure_serial")
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            connection, errors = _serial_from_input(user_input)
+            if not errors and await _async_port_in_use(
+                self.hass, connection.port, ignore_entry_id=entry.entry_id
+            ):
+                errors = {CONF_SERIAL_PORT: "serial_port_in_use"}
+            if not errors:
+                result, errors = await self._async_change(entry, connection)
+                if result is not None:
+                    return result
+
+        suggested = user_input
+        if suggested is None:
+            suggested = dict(entry.data)
+            if CONF_SERIAL_BAUDRATE in suggested:
+                suggested[CONF_SERIAL_BAUDRATE] = str(suggested[CONF_SERIAL_BAUDRATE])
+        ports = await _async_port_choices(self.hass)
+        if user_input is None and not ports and not suggested.get(CONF_SERIAL_PORT):
+            errors = {CONF_SERIAL_PORT: "no_serial_ports"}
+        schema = _serial_schema(ports, entry.data.get(CONF_SERIAL_STOPBITS))
+        return self.async_show_form(
+            step_id="reconfigure_serial",
+            data_schema=self.add_suggested_values_to_schema(schema, suggested),
+            errors=errors,
+        )
+
+    async def _async_change(
+        self, entry: config_entries.ConfigEntry, connection: ConnectionConfig
+    ):
+        """Test settings for an existing entry.
+
+        Returns (flow result, None) or (None, errors).
+        """
+        try:
+            current = connection_from_entry_data(entry.data)
+        except ConnectionConfigError:
+            current = None
+
+        hub = None
+        if entry.state is config_entries.ConfigEntryState.LOADED:
+            hub = _get_hub(self.hass, entry)
+        # Set if the new settings point to what the running hub is already using.
+        shared = None
+        if hub is not None:
+            shared = await _async_on_link(self.hass, connection, hub.connection)
+        if shared is not None and hub.online and shared == hub.connection:
+            # The hub is working with this connection now, so there is nothing to
+            # test.
+            if connection == hub.connection or isinstance(connection, NetworkConnection):
+                return self.async_abort(reason="reconfigure_successful"), None
+            # The open port under another name: save the name the user chose.
+            return self._save(entry, connection), None
+
+        try:
+            if shared is not None:
+                check = await hub.async_probe_in_place(connection)
+                if check.ok:
+                    self._held_hub = hub
+            else:
+                check = await _async_check_new_link(self.hass, connection)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception")
+            return None, {"base": "unknown"}
+        if not check.ok:
+            return None, {"base": _link_error(connection, check)}
+
+        if entry.data.get(CONF_DEVICE_KEY_SOURCE) == "qid":
+            if check.serial != (entry.data.get(CONF_DEVICE_KEY) or entry.unique_id):
+                self._resume_held_hub()
+                key = "different_inverter" if check.serial else "cannot_read_serial_number"
+                return None, {"base": key}
+        elif entry.version >= 2 and (
+            current is None
+            or await _async_on_link(self.hass, connection, current) != current
+        ):
+            # Without a serial number, only the user knows which inverter this is.
+            self._tested = connection
+            return await self.async_step_reconfigure_confirm(), None
+        return self._save(entry, connection), None
+
+    async def async_step_reconfigure_confirm(self, user_input=None):
+        if user_input is not None:
+            return self._save(self._reconfigured_entry(), self._tested)
+        return self.async_show_form(
+            step_id="reconfigure_confirm", data_schema=vol.Schema({})
+        )
+
+    def _save(
+        self, entry: config_entries.ConfigEntry, connection: ConnectionConfig
+    ):
+        # The reload opens the released port again.
+        self._held_hub = None
+        return self.async_update_reload_and_abort(
+            entry, data=entry_data_with_connection(entry.data, connection)
+        )
+
+    def _resume_held_hub(self) -> None:
+        hub, self._held_hub = self._held_hub, None
+        if hub is not None:
+            hub.async_resume()
+
+    @callback
+    def async_remove(self) -> None:
+        """The dialog was closed, so give the released port back to its hub."""
+        self._resume_held_hub()
 
     @staticmethod
     @callback
@@ -626,11 +1058,3 @@ class OptionsFlowHandler(config_entries.OptionsFlowWithReload):
         return self.async_show_form(
             step_id=step_id, data_schema=schema, errors=errors, description_placeholders=placeholders
         )
-
-
-class CannotConnect(exceptions.HomeAssistantError):
-    """Error to indicate we cannot connect."""
-
-
-class InvalidHost(exceptions.HomeAssistantError):
-    """Error to indicate there is an invalid hostname."""

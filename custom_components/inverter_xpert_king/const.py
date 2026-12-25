@@ -2,6 +2,29 @@
 # name for the integration.
 DOMAIN = "inverter_xpert_king"
 
+# How the inverter is reached. Entries without a connection type are network
+# entries. Host and port use Home Assistant's own CONF_HOST / CONF_PORT.
+CONF_CONNECTION_TYPE = "connection_type"
+CONNECTION_TYPE_NETWORK = "network"
+CONNECTION_TYPE_SERIAL = "serial"
+CONF_SERIAL_PORT = "serial_port"
+CONF_SERIAL_BAUDRATE = "serial_baudrate"
+CONF_SERIAL_BYTESIZE = "serial_bytesize"
+CONF_SERIAL_PARITY = "serial_parity"
+CONF_SERIAL_STOPBITS = "serial_stopbits"
+CONF_SERIAL_FLOW_CONTROL = "serial_flow_control"
+
+SERIAL_PARITY_OPTIONS = ("none", "even", "odd", "mark", "space")
+# Stored as text so that values are never compared as floats.
+SERIAL_STOPBITS_OPTIONS = ("1", "1.5", "2")
+SERIAL_FLOW_CONTROL_OPTIONS = ("none", "rtscts", "dsrdtr")
+
+DEFAULT_SERIAL_BAUDRATE = 2400
+DEFAULT_SERIAL_BYTESIZE = 8
+DEFAULT_SERIAL_PARITY = "none"
+DEFAULT_SERIAL_STOPBITS = "1"
+DEFAULT_SERIAL_FLOW_CONTROL = "none"
+
 # Reject inverter responses whose CRC doesn't match. Flip to False to fall
 # back to the old unchecked behaviour; frame parsing is identical either way.
 VERIFY_RESPONSE_CRC = True
@@ -104,3 +127,7 @@ PROFILE_FIELD_TO_QPIRI_PARAM = {
 # the same as a connection lost with no rollback attempted at all.
 ISSUE_PROFILE_APPLY_MIXED_STATE = "battery_profile_apply_mixed_state"
 ISSUE_PROFILE_APPLY_TRANSPORT_UNKNOWN = "battery_profile_apply_transport_unknown"
+
+# Time limit for the I/O of one poll group or one setup attempt. It is shorter than
+# the 30 s timeout of the coordinators.
+POLL_BUDGET_S = 25

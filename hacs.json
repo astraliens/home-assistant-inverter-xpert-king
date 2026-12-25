@@ -1,6 +1,7 @@
 {
   "name": "Inverter Axpert King",
   "content_in_root": false,
+  "homeassistant": "2026.5.0",
   "render_readme": true,
   "iot_class": "Local Pull"
 }

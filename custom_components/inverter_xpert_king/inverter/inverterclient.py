@@ -1,19 +1,44 @@
 import json
 import logging
-import socket
 import time
+from enum import Enum
 from os import path
 from textwrap import wrap
 
-from ..const import VERIFY_RESPONSE_CRC
+from ..const import POLL_BUDGET_S, VERIFY_RESPONSE_CRC
 from .crc16pureclass import CRC16Calc
+from .transport import (
+    MAX_FRAME_BYTES,
+    SerialTransport,
+    TcpTransport,
+    Transport,
+    TransportError,
+    TransportOpenError,
+    TransportTimeout,
+    TransportWriteError,
+    WriteDisposition,
+    line_timing,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
-SOCKET_TIMEOUT = 10
-# Real frames are well under 200 bytes; anything past this without a
-# terminator means the stream is desynchronised, not just slow.
-MAX_FRAME_BYTES = 512
+# One time limit for a whole reply, however many reads it takes. Serial connections
+# calculate theirs from the line speed.
+RESPONSE_TIMEOUT_S = 10
+
+# Commands of each poll group in request order, with the typical reply size in bytes.
+POLL_GROUPS = {
+    'data': {
+        'QPIGS': 110, 'QMOD': 5, 'QPIWS': 40, 'QFLAG': 20,
+        'QET': 12, 'QLT': 12, 'QLD': 12, 'QPIGS2': 20,
+    },
+    'conf': {
+        'QID': 20, 'QGMN': 8, 'QPIRI': 105, 'QVFW': 20,
+        'QVFW3': 20, 'QVFW2': 20, 'VERFW:': 20, 'QMN': 20,
+    },
+}
+# Assumed device delay before each reply in a normal poll.
+TYPICAL_DEVICE_DELAY_S = 0.5
 # Shared rate limit for anomaly logging (CRC mismatches, field parse
 # failures, stale frames) so a persistent condition logs occasionally
 # instead of once per poll.
@@ -25,7 +50,72 @@ CRC_BUMP_BYTES = frozenset({0x28, 0x0A, 0x0D})  # '(' , LF, CR
 
 
 class InverterCommError(Exception):
-    """Transport-level failure talking to the inverter (closed link, no terminator, ...)."""
+    """A reply that is not a valid frame."""
+
+
+class CommFailure(Enum):
+    """Why the last request got no usable reply."""
+
+    NONE = "none"
+    NOT_CONNECTED = "not_connected"
+    OPEN_FAILED = "open_failed"
+    TIMEOUT = "timeout"
+    DISCONNECTED = "disconnected"
+    PROTOCOL = "protocol"
+
+
+# Failures of the link itself, not of the device's reply.
+TRANSPORT_FAILURES = frozenset({
+    CommFailure.NOT_CONNECTED,
+    CommFailure.OPEN_FAILED,
+    CommFailure.TIMEOUT,
+    CommFailure.DISCONNECTED,
+})
+
+
+# Identity attributes and their getters, in the order they are first requested.
+_IDENTITY_FIELDS = {
+    'model_general': 'get_model2',
+    'model': 'get_model',
+    'cpu_firmware': 'get_cpu_firmware_version',
+    'panel_firmware': 'get_panel_firmware_version',
+    'bt_firmware': 'get_bt_version',
+    'ble_firmware': 'get_ble_firmware_version',
+}
+
+
+def _request_bytes(command: str) -> int:
+    # Two CRC bytes and CR. QLD also sends a date.
+    return len(command) + 3 + (8 if command == 'QLD' else 0)
+
+
+def poll_worst_case_s(connection, command_type: str) -> float:
+    """Longest a serial poll group should take, one lost reply included."""
+    timing = line_timing(connection)
+    replies = POLL_GROUPS[command_type]
+    healthy = sum(
+        timing.wire_s(_request_bytes(command) + reply) + TYPICAL_DEVICE_DELAY_S
+        for command, reply in replies.items()
+    )
+    longest_request = max(map(_request_bytes, replies))
+    return (
+        healthy
+        + timing.response_timeout_s(longest_request)
+        + timing.guard_s
+        + timing.quiet_s
+    )
+
+
+def fits_poll_budget(connection) -> bool:
+    """False if the line is too slow for a poll group to finish in time."""
+    return all(
+        poll_worst_case_s(connection, command_type) <= POLL_BUDGET_S
+        for command_type in POLL_GROUPS
+    )
+
+
+def _earliest(*deadlines: float | None) -> float | None:
+    return min((d for d in deadlines if d is not None), default=None)
 
 
 def _produced_field_names(field_conf) -> list[str]:
@@ -63,10 +153,8 @@ def escape_crc_bytes(crc_int):
 
 
 class InverterClient:
-    def __init__(self, device_ip: str, device_port: int):
-        self.device_ip = device_ip
-        self.device_port = device_port
-        self.connected = False
+    def __init__(self, transport: Transport):
+        self.transport = transport
 
         self.model_general = ''
         self.model = ''
@@ -75,6 +163,9 @@ class InverterClient:
         self.bt_firmware = ''
         # Bluetooth CPU from VERFW: — separate from bt_firmware (QVFW2 / SCC1).
         self.ble_firmware = ''
+        # Identity fields not requested yet, and those already retried.
+        self._identity_queue = list(_IDENTITY_FIELDS)
+        self._identity_retried: set[str] = set()
 
         self._command_defs = None
         self.crc_mismatch_count = 0
@@ -98,54 +189,127 @@ class InverterClient:
         self.stale_frame_count = 0
         self._last_stale_frame_log = 0.0
 
-        # Whether the most recent get_data() call's own sendall() returned
-        # without raising - i.e. that request's bytes did leave this
-        # process for the socket, whatever happened to the reply after
-        # that. False means the opposite is reliably known: nothing for
-        # that call reached the wire at all (not connected, or the send
-        # itself raised before completing). Reset on every get_data() call.
-        self.last_sendall_succeeded = True
+        # Set while a reply to an earlier request may still arrive, on links that stay
+        # open after a failure. Kept across close and reopen.
+        self._needs_resync = False
+        # Set when a reply was returned although more input was still expected.
+        self._tail_abandoned = False
+        # True on links that stay open, until the line has been seen quiet. A reply to
+        # the previous user of the port may still arrive, so wait for a quiet line
+        # first.
+        self._line_unproven = transport.resynchronises
+        # True if the last request left the link unable to take another one yet.
+        self.line_unsettled = False
 
-    def connect(self):
-        # Keep an already-open socket. Opening another would orphan the
-        # descriptor currently held in client_socket.
-        if self.connected and getattr(self, "client_socket", None) is not None:
-            return 1
+        # While True, the link must not be opened.
+        self.open_forbidden = False
+        # Why the last attempt to open the link failed.
+        self.last_open_error: str | None = None
+        # (reason, detail) of the first link problem since this was last cleared.
+        self.link_problem: tuple[str, str] | None = None
 
-        sock = None
-        try:
-            sock = socket.socket()
-            sock.settimeout(SOCKET_TIMEOUT)
-            sock.connect((self.device_ip, self.device_port))
-        except OSError as exc:
-            _LOGGER.debug("Connect to %s:%s failed: %s", self.device_ip, self.device_port, exc)
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-            self.connected = False
-            return 0
+        # Result of the last get_data() call.
+        self.last_failure = CommFailure.NONE
+        self.last_write_disposition = WriteDisposition.NOT_SENT
+        # Extra time limit for requests made while metadata is read.
+        self._hydration_deadline: float | None = None
 
-        self.client_socket = sock
-        self.connected = True
-        # A new socket starts with a clean slate — any leftover bytes
-        # belonged to the previous connection's stream, not this one.
+    @classmethod
+    def for_connection(cls, connection) -> "InverterClient":
+        """Create a client for a configured connection."""
+        # Imported here so this module stays usable without Home Assistant.
+        from ..connection import SerialConnection
+
+        if isinstance(connection, SerialConnection):
+            return cls(SerialTransport(connection))
+        return cls(TcpTransport(connection.host, connection.port))
+
+    @property
+    def connected(self) -> bool:
+        return self.transport.is_open
+
+    @property
+    def transport_failed(self) -> bool:
+        """True if the last request failed on the link, not on the device's reply."""
+        return self.last_failure in TRANSPORT_FAILURES
+
+    @property
+    def last_sendall_succeeded(self) -> bool:
+        """False only if no part of the last request can have been sent."""
+        return self.last_write_disposition is not WriteDisposition.NOT_SENT
+
+    def open(self, deadline: float | None = None) -> bool:
+        """Open the link without sending anything. False if it cannot be opened."""
+        if self.transport.is_open:
+            return True
+        if self.open_forbidden:
+            return False
+        # Leftover bytes came from the previous connection.
         self._frame_leftover = b''
-        self._read_identity()
-        return 1
+        try:
+            self.transport.open(deadline)
+        except TransportOpenError as exc:
+            _LOGGER.debug("Connect to %s failed: %s", self.transport.target, exc)
+            self.last_open_error = exc.reason
+            self.note_link_problem(exc.reason, str(exc))
+            return False
+        self.last_open_error = None
+        return True
+
+    def note_link_problem(self, reason: str, detail: str) -> None:
+        """Keep the first problem since `link_problem` was last cleared."""
+        if self.link_problem is None:
+            self.link_problem = (reason, detail)
+
+    @property
+    def metadata_pending(self) -> bool:
+        """True while some identity field has not been requested yet."""
+        return bool(self._identity_queue)
+
+    def identity_pending(self, attribute: str) -> bool:
+        """True while the field for `attribute` has not been requested yet."""
+        return attribute in self._identity_queue
+
+    def hydrate_metadata(self, deadline: float | None = None) -> None:
+        """Read the remaining identity fields over an open link. Never raises."""
+        if not self.connected:
+            return
+        self._hydration_deadline = deadline
+        try:
+            self._read_identity()
+        finally:
+            self._hydration_deadline = None
 
     def _read_identity(self):
-        """Read model/firmware right after connect. Never raises, and each
-        field is read on its own: a device refusing one command (QVFW2 is
-        KING-only and NAKs on other models; VERFW: is absent on most of
-        the family) must not cost the others."""
-        self.model_general = self._read_identity_field(self.get_model2)
-        self.model = self._read_identity_field(self.get_model)
-        self.cpu_firmware = self._read_identity_field(self.get_cpu_firmware_version)
-        self.panel_firmware = self._read_identity_field(self.get_panel_firmware_version)
-        self.bt_firmware = self._read_identity_field(self.get_bt_version)
-        self.ble_firmware = self._read_identity_field(self.get_ble_firmware_version)
+        """Read each field on its own: a device refusing one command (QVFW2 is
+        KING-only and NAKs on other models; VERFW: is absent on most of the family)
+        must not cost the others.
+
+        A failing link ends the sweep and the next call continues from there. A field
+        whose request was sent but not answered is moved to the end of the queue once
+        and then dropped. A field that was never sent keeps its place. A damaged reply
+        is also retried once, without ending the sweep.
+        """
+        for attribute in list(self._identity_queue):
+            self.last_failure = CommFailure.NONE
+            self.last_write_disposition = WriteDisposition.NOT_SENT
+            value = self._read_identity_field(getattr(self, _IDENTITY_FIELDS[attribute]))
+            if self.last_failure is CommFailure.PROTOCOL:
+                self._give_second_turn(attribute)
+                continue
+            if not self.transport_failed:
+                setattr(self, attribute, value)
+                self._identity_queue.remove(attribute)
+                continue
+            if self.last_sendall_succeeded:
+                self._give_second_turn(attribute)
+            return
+
+    def _give_second_turn(self, attribute: str) -> None:
+        self._identity_queue.remove(attribute)
+        if attribute not in self._identity_retried:
+            self._identity_retried.add(attribute)
+            self._identity_queue.append(attribute)
 
     def _read_identity_field(self, getter):
         try:
@@ -155,34 +319,26 @@ class InverterClient:
             return ''
 
     def disconnect(self):
-        sock = getattr(self, 'client_socket', None)
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        self.connected = False
+        self.transport.close()
         self._frame_leftover = b''
         return 1
 
     def reconnect(self):
-        """Reconnect the socket. Must never raise, even if the device
-        replies with garbage or nothing at all right after connecting."""
+        """Close the link and open it again. Must never raise."""
         try:
             self.disconnect()
-            self.connect()
+            self.open()
         except Exception as exc:
-            _LOGGER.warning("Reconnect to %s:%s failed: %s", self.device_ip, self.device_port, exc)
-            self.connected = False
+            _LOGGER.warning("Reconnect to %s failed: %s", self.transport.target, exc)
 
     def calc_crc(self, command):
         crc_calc = CRC16Calc()
         crc_int = crc_calc.crc16xmodem(command)
         return escape_crc_bytes(crc_int)
 
-    def _read_frame(self):
+    def _read_frame(self, deadline: float | None = None):
         """Read one frame, assembling a response that may arrive in several
-        TCP segments.
+        pieces.
 
         Commands are strictly serialised (one outstanding request at a
         time, device never sends unsolicited data), so any extra complete
@@ -195,16 +351,19 @@ class InverterClient:
         A complete frame followed by trailing partial bytes is itself
         evidence that the complete frame is stale — the real reply is
         still arriving behind it. So instead of returning right away, we
-        keep reading for that tail to complete, bounded by the same socket
-        timeout and MAX_FRAME_BYTES guard as any other read, and prefer
+        keep reading for that tail to complete, bounded by the same deadline
+        and MAX_FRAME_BYTES guard as any other read, and prefer
         whatever completes over what we already have. If the tail never
         completes we fall back to the newest complete frame in hand rather
         than raising — we already have a usable answer. The common case,
         exactly one frame with nothing after it, returns immediately with
         no added latency.
         """
+        if deadline is None:
+            deadline = time.monotonic() + RESPONSE_TIMEOUT_S
         buf = bytearray(self._frame_leftover)
         self._frame_leftover = b''
+        self._tail_abandoned = False
 
         def _extract_frames():
             found = []
@@ -216,10 +375,7 @@ class InverterClient:
                 del buf[:term + 1]
 
         while b'\r' not in buf:
-            chunk = self.client_socket.recv(256)
-            if not chunk:
-                raise InverterCommError("connection closed by peer")
-            buf += chunk
+            buf += self.transport.read(256, deadline)
             if len(buf) > MAX_FRAME_BYTES:
                 raise InverterCommError(f"frame exceeded {MAX_FRAME_BYTES} bytes without a terminator")
 
@@ -227,16 +383,14 @@ class InverterClient:
 
         while buf:
             try:
-                chunk = self.client_socket.recv(256)
-            except OSError:
+                buf += self.transport.read(256, deadline)
+            except TransportError:
                 buf.clear()
+                self._tail_abandoned = True
                 break
-            if not chunk:
-                buf.clear()
-                break
-            buf += chunk
             if len(buf) > MAX_FRAME_BYTES:
                 buf.clear()
+                self._tail_abandoned = True
                 break
             frames.extend(_extract_frames())
 
@@ -287,11 +441,50 @@ class InverterClient:
             self._last_crc_warning = now
         return False
 
-    def get_data(self, command, param=''):
-        self.last_sendall_succeeded = False
+    def _resynchronise(self, deadline: float | None, *, settle_only: bool = False) -> bool:
+        """Wait until no more input from an earlier request can arrive.
+
+        With `settle_only`, only wait for the line to be quiet. It is used when the
+        reply arrived but was damaged. Returns False if the line did not go quiet, and
+        the next request then tries again.
+        """
+        self._needs_resync = True
+        # Cleared again only if the line turns out to be quiet.
+        self.line_unsettled = True
+        timing = self.transport.timing
+        guard_s = 0.0 if settle_only else timing.guard_s
+        hard_s = timing.hard_s
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < guard_s + timing.quiet_s:
+                return False
+            hard_s = min(hard_s, remaining)
+        if not self.transport.recover_after_timeout(guard_s, timing.quiet_s, hard_s):
+            _LOGGER.debug("%s did not fall silent", self.transport.target)
+            self.disconnect()
+            return False
+        self._frame_leftover = b''
+        self._needs_resync = False
+        self._line_unproven = False
+        self.line_unsettled = False
+        return True
+
+    def get_data(self, command, param='', *, allow_open=True, deadline=None):
+        """Send one request and return the reply's fields, or [] on any failure.
+
+        `deadline` limits the whole exchange, including opening the link. With
+        `allow_open=False` the link is not opened.
+        """
+        self.last_failure = CommFailure.NONE
+        self.last_write_disposition = WriteDisposition.NOT_SENT
+        self.line_unsettled = False
+        deadline = _earliest(deadline, self._hydration_deadline)
         if not self.connected:
-            self.connect()
-            if not self.connected:
+            if not allow_open:
+                self.last_failure = CommFailure.NOT_CONNECTED
+                return []
+            if not self.open(deadline):
+                self.last_failure = CommFailure.OPEN_FAILED
                 return []
 
         if command == 'QLD' and param == '':
@@ -300,23 +493,64 @@ class InverterClient:
         request = command + param
         message = bytes(request, 'latin1') + self.calc_crc(request) + bytes([13])
 
+        resynchronises = self.transport.resynchronises
+        if resynchronises and (self._needs_resync or self._line_unproven):
+            if not self._resynchronise(deadline, settle_only=not self._needs_resync):
+                self.last_failure = CommFailure.TIMEOUT
+                return []
+
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            self.last_failure = CommFailure.TIMEOUT
+            return []
+        timing = self.transport.timing
+        response_timeout = (
+            RESPONSE_TIMEOUT_S if timing is None else timing.response_timeout_s(len(message))
+        )
+        frame_deadline = _earliest(now + response_timeout, deadline)
+
+        # Stays set if the exchange is interrupted before a reply arrives.
+        self._needs_resync = resynchronises
         try:
-            self.client_socket.sendall(message)
-            self.last_sendall_succeeded = True
-            frame = self._read_frame()
-        except (OSError, InverterCommError) as exc:
+            self.last_write_disposition = self.transport.write_all(message, frame_deadline)
+            frame = self._read_frame(frame_deadline)
+        except (TransportError, InverterCommError) as exc:
             _LOGGER.debug("get_data(%s) transport error: %s", command, exc)
-            self.disconnect()
+            if isinstance(exc, TransportWriteError):
+                self.last_write_disposition = exc.disposition
+                if exc.disposition is WriteDisposition.NOT_SENT:
+                    self._needs_resync = False
+            if isinstance(exc, TransportTimeout):
+                self.last_failure = CommFailure.TIMEOUT
+            elif isinstance(exc, InverterCommError):
+                self.last_failure = CommFailure.PROTOCOL
+            else:
+                self.last_failure = CommFailure.DISCONNECTED
+                if resynchronises:
+                    self.note_link_problem("disconnected", str(exc))
+            if resynchronises and isinstance(exc, (TransportTimeout, InverterCommError)):
+                self._resynchronise(deadline)
+            else:
+                self.disconnect()
             return []
 
         try:
             text, body, crc_bytes = self._split_frame(frame)
         except InverterCommError as exc:
             _LOGGER.debug("get_data(%s) malformed frame: %s", command, exc)
+            self.last_failure = CommFailure.PROTOCOL
+            if resynchronises:
+                self._resynchronise(deadline)
             return []
 
         if VERIFY_RESPONSE_CRC and not self._verify_crc(command, body, crc_bytes):
+            self.last_failure = CommFailure.PROTOCOL
+            if resynchronises:
+                # If the terminator is damaged, the rest of the reply may still be
+                # arriving.
+                self._resynchronise(deadline, settle_only=True)
             return []
+        self._needs_resync = resynchronises and self._tail_abandoned
 
         if text in ('NAK', 'ACK'):
             return [text]
@@ -354,13 +588,8 @@ class InverterClient:
 
     def GetCommandByType(self,command_type):
         command_data=self.GetCommandList()
-        command_list={
-               'data':['QPIGS','QMOD','QPIWS','QFLAG','QET','QLT','QLD','QPIGS2'],
-               'conf':['QID','QGMN','QPIRI','QVFW','QVFW3','QVFW2','VERFW:','QMN']
-        }
-
         command_result={}
-        for command in command_list[command_type]:
+        for command in POLL_GROUPS[command_type]:
            if command in command_data:
             command_result[command]=command_data[command]
 
@@ -576,6 +805,8 @@ class InverterClient:
         value = ''
         for command in ('VERFW:', 'VERFW'):
             data = self.get_data(command)
+            if self.transport_failed or self.last_failure is CommFailure.PROTOCOL:
+                break
             if not data or data == ['NAK']:
                 continue
             raw = data[0].replace('VERFW:', '').strip()

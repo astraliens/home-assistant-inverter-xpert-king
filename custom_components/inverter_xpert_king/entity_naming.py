@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import slugify
 
+from .connection import identity_slug_source
 from .entity_gate import DELETED_LOOKUP_FAILED, get_deleted_entity
 
 # Diagnostic connection sensor — not a wire field; absence tracking and
@@ -24,22 +25,13 @@ def slug_part(value: str) -> str:
 
 
 def connection_target(hub) -> str:
-    """Endpoint shown as the connection sensor state.
-
-    TCP today is host:port. When serial transport lands, extend this one
-    helper so both the diagnostic state and the identity fallback stay
-    aligned.
-    """
-    return f"{hub.host}:{hub.port}"
+    """Endpoint shown as the connection sensor state."""
+    return hub.display_target
 
 
 def connection_identity_slug(hub) -> str:
-    """Identity segment when the device key did not come from the device.
-
-    TCP: host and port slugified together. Serial later: put the port
-    path in this same slot rather than inventing a second scheme.
-    """
-    return slug_part(f"{hub.host}_{hub.port}")
+    """Identity part to use when the device key did not come from the device."""
+    return slug_part(identity_slug_source(hub.connection))
 
 
 def identity_slug(inverter) -> str:

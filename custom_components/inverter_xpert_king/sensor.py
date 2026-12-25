@@ -227,11 +227,11 @@ class SensorBase(CoordinatorEntity, SensorEntity):
 
 
 class SensorInverterConnection(SensorEntity):
-    """Shows the configured connection endpoint (host:port today).
+    """Shows the configured endpoint: host:port or the serial port path.
 
     Not backed by a coordinator poll — availability must not follow the
     inverter link, because that is the situation this sensor exists to
-    explain. Reconfigure reloads the entry, so a new address appears
+    explain. Reconfigure reloads the entry, so a new endpoint appears
     without a separate update path.
     """
 

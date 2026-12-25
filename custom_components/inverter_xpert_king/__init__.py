@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
 
 from . import hub
+from .connection import ConnectionConfigError, connection_from_entry_data
 from .const import (
     CONF_ADVANCED_SETTINGS,
+    CONF_CONNECTION_TYPE,
     CONF_DEVICE_KEY,
     CONF_DEVICE_KEY_SOURCE,
     CONF_LEGACY_DEVICE_KEY,
+    CONNECTION_TYPE_NETWORK,
     DEFAULT_ADVANCED_SETTINGS,
     DOMAIN,
+    POLL_BUDGET_S,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -140,6 +145,8 @@ def _sync_advanced_settings_offer(hass: HomeAssistant, entry: ConfigEntry) -> No
 
 def _compute_legacy_device_id(entry: ConfigEntry) -> str:
     """Pre-migration device identity, derived from whatever host entry.data has right now."""
+    # Only entries still on version 1 get here, and those are always network
+    # ones; everything else reads the endpoint through connection.py.
     return f"{entry.data[CONF_HOST].lower()}_1"
 
 
@@ -316,18 +323,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Store an instance of the "connecting" class that does the work of speaking
     # with your actual devices.
-    inverter_hub = hub.Hub(
-        hass,
-        entry.data[CONF_HOST],
-        entry.data[CONF_PORT],
-        device_key,
-        device_key_source,
-    )
-    await inverter_hub.async_connect()
-
+    try:
+        inverter_hub = hub.Hub(
+            hass,
+            connection_from_entry_data(entry.data),
+            device_key,
+            device_key_source,
+            entry_id=entry.entry_id,
+        )
+    except ConnectionConfigError as err:
+        raise ConfigEntryError(
+            f"{entry.title} has unusable connection settings ({err})"
+        ) from err
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = inverter_hub
 
     try:
+        # One time limit for connecting, reading metadata and the first poll, so an
+        # unreachable or silent device cannot hold up setup for minutes.
+        setup_deadline = time.monotonic() + POLL_BUDGET_S
+        await inverter_hub.async_connect(setup_deadline)
+        if not inverter_hub.online:
+            raise ConfigEntryNotReady(f"Cannot connect to {inverter_hub.display_target}")
+        await inverter_hub.async_hydrate_metadata(setup_deadline)
+
         # Created once, here, before any platform is forwarded - platforms can
         # be set up concurrently, so this is the only point that is guaranteed
         # to run before either of them. Both the sensor and switch platforms
@@ -340,9 +358,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             inverter_hub,
             inverter_hub.inverters[0],
             require_reply_at_setup=True,
+            setup_deadline=setup_deadline,
         )
         await data_coordinator.async_config_entry_first_refresh()
         inverter_hub.data_coordinator = data_coordinator
+
+        # Otherwise a reply lost during the first poll would leave the model out of
+        # the device name and of the entity ids chosen below.
+        await inverter_hub.async_resume_metadata(setup_deadline)
 
         # Same reasoning, for the 'conf' group - sensor.py, select.py and
         # number.py all read from this one instead of polling QPIRI again.
@@ -357,9 +380,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # This creates each HA object for each platform your device requires.
         # It's done by calling the `async_setup_entry` function in each platform module.
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
-        # HA does not run unload when setup raises, so close the socket and
-        # drop the hub here - otherwise retries stack stale connections.
+    except BaseException:
+        # HA does not run unload when setup raises or is cancelled, so close the
+        # connection and drop the hub here. Otherwise retries pile up stale
+        # connections or find the serial port still in use.
         await inverter_hub.async_close()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         raise
@@ -435,11 +459,14 @@ def _find_entity_collision(entity_registry, entry_id, old_prefix, device_key):
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Move identity from the gateway address to the inverter serial (v1 -> v2).
+    """Bring an entry up to version 2.2.
 
-    Only re-keys the entity/device unique ids and bumps the entry version;
-    entity_id is never touched (recorder history and automations key on
-    that, not unique_id), and no entity is disabled here - there is no
+    1 -> 2 moves identity from the gateway address to the inverter serial;
+    2.1 -> 2.2 stores the connection type.
+
+    The identity step only re-keys the entity/device unique ids and bumps
+    the entry version; entity_id is never touched (recorder history and
+    automations key on that, not unique_id), and no entity is disabled here - there is no
     poll evidence yet at migration time to tell a genuinely unsupported
     field from one that simply hasn't answered on this run.
 
@@ -456,6 +483,13 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if entry.version == 2:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
+        # A newer minor version is compatible, so it is left as it is.
+        if entry.minor_version < 2:
+            hass.config_entries.async_update_entry(
+                entry,
+                data={CONF_CONNECTION_TYPE: CONNECTION_TYPE_NETWORK, **entry.data},
+                minor_version=2,
+            )
         return True
     if entry.version > 2:
         # A newer release migrated this entry further than this build
@@ -522,10 +556,14 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         return True
 
-    old_device = device_registry.async_get_device(identifiers={(DOMAIN, old_inverter_id)})
+    old_device = hub.find_entry_device(device_registry, entry.entry_id, old_inverter_id)
     if old_device is not None:
-        conflict = device_registry.async_get_device(identifiers={(DOMAIN, device_key)})
-        if conflict is not None and conflict.id != old_device.id:
+        # A device of any entry of this integration may already have the identifier.
+        holders = (
+            hub.find_entry_device(device_registry, other.entry_id, device_key)
+            for other in hass.config_entries.async_entries(DOMAIN)
+        )
+        if any(holder and holder.id != old_device.id for holder in holders):
             _LOGGER.warning(
                 "Identity migration for %s deferred: device identifier %s is "
                 "already in use by another device; the integration keeps running "
@@ -578,8 +616,14 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.config_entries.async_update_entry(
         entry,
         unique_id=device_key,
-        data={**entry.data, CONF_DEVICE_KEY: device_key, CONF_DEVICE_KEY_SOURCE: source},
+        data={
+            CONF_CONNECTION_TYPE: CONNECTION_TYPE_NETWORK,
+            **entry.data,
+            CONF_DEVICE_KEY: device_key,
+            CONF_DEVICE_KEY_SOURCE: source,
+        },
         version=2,
+        minor_version=2,
     )
     _LOGGER.info(
         "Migrated %s from %s to serial-based identity %s (%d entities re-keyed, device updated: %s)",
@@ -595,7 +639,8 @@ async def _async_resolve_device_key(
 
     Prefers an already-stored key (a retry of a previously interrupted
     migration), then a freshly read serial, then a one-time generated
-    fallback - but only once we've actually reached the device. An
+    fallback - but only once we've actually reached the device. Some never
+    reply to QID, so a good QMOD reply counts as reaching it too. An
     unreachable device with no stored key yields (None, None) so the
     caller can fail closed and retry later, rather than permanently
     generating an identity for a device we've never talked to.
@@ -604,12 +649,20 @@ async def _async_resolve_device_key(
     if stored:
         return stored, entry.data.get(CONF_DEVICE_KEY_SOURCE, "generated")
 
-    probe = hub.Hub(hass, entry.data[CONF_HOST], entry.data[CONF_PORT])
+    probe = hub.Hub(hass, connection_from_entry_data(entry.data))
     try:
-        await probe.async_connect()
+        deadline = time.monotonic() + POLL_BUDGET_S
+        await probe.async_connect(deadline)
         if not probe.online:
             return None, None
         serial = await probe.async_run(probe.inverter_client.get_serial)
+        if not serial and probe.inverter_client.transport_failed:
+            if not await probe.async_run(
+                hub.answers_mode_query, probe.inverter_client, deadline
+            ):
+                # The gateway accepted the connection but the inverter did not answer.
+                # It was not reached, so do not generate an identity.
+                return None, None
         device_key = hub.normalize_serial(serial)
         if device_key:
             return device_key, "qid"

@@ -3,7 +3,14 @@
     "step": {
       "user": {
         "title": "Inverter Xpert King",
-        "description": "Connect to the inverter via RS232-TCP gateway. Extra settings can be enabled now or later under Configure. WARNING! An incorrect value here may cut off power to the load or damage the battery - enable only if you know how to adjust battery voltage and current.",
+        "description": "How is the inverter connected?",
+        "data": {
+          "connection_type": "Connection type"
+        }
+      },
+      "network": {
+        "title": "Network gateway",
+        "description": "The inverter is connected to an RS232-TCP gateway on your network.",
         "data": {
           "host": "Host",
           "port": "Port",
@@ -15,9 +22,40 @@
           "advanced_settings": "Adds settings to change battery type, battery voltage thresholds, charge/discharge current limits, output source priority, operation logic. WARNING! An incorrect value here may cut off power to the load or damage the battery - enable only if you know how to adjust battery voltage and current."
         }
       },
+      "serial": {
+        "title": "Serial port",
+        "description": "The inverter is connected by cable to the server that runs Home Assistant, directly or through a USB-RS232 adapter. Do not use a TTL adapter: the inverter port is RS232.",
+        "data": {
+          "serial_port": "Port",
+          "serial_baudrate": "Baud rate",
+          "serial_parity": "Parity",
+          "serial_stopbits": "Stop bits",
+          "serial_flow_control": "Hardware flow control",
+          "advanced_settings": "Enable advanced settings"
+        },
+        "data_description": {
+          "serial_port": "Choose a port from the list. If it is not there, type its path, preferably one that starts with /dev/serial/by-id: it does not change after a restart.",
+          "serial_baudrate": "2400 for most of these inverters. The exact value is in the inverter manual.",
+          "serial_parity": "Leave \"None\" unless the inverter manual says otherwise.",
+          "serial_stopbits": "Leave 1 unless the inverter manual says otherwise.",
+          "serial_flow_control": "Leave \"None\" unless the inverter manual says otherwise.",
+          "advanced_settings": "Adds settings to change battery type, battery voltage thresholds, charge/discharge current limits, output source priority, operation logic. WARNING! An incorrect value here may cut off power to the load or damage the battery - enable only if you know how to adjust battery voltage and current."
+        }
+      },
+      "confirm_identity": {
+        "title": "Serial number not available",
+        "description": "The inverter answers but does not report its serial number. You can still add it. If you change the connection later, make sure it leads to the same inverter: the integration will not be able to check that."
+      },
       "reconfigure": {
         "title": "Update connection",
-        "description": "Point the integration at a new gateway address.",
+        "description": "Choose how the inverter is connected now. Entities and their history will be kept.",
+        "data": {
+          "connection_type": "Connection type"
+        }
+      },
+      "reconfigure_network": {
+        "title": "Network gateway",
+        "description": "Enter the address of the gateway the inverter is connected to.",
         "data": {
           "host": "Host",
           "port": "Port"
@@ -26,15 +64,54 @@
           "host": "IP address or hostname of the RS232-TCP gateway.",
           "port": "TCP port of RS232-TCP gateway."
         }
+      },
+      "reconfigure_serial": {
+        "title": "Serial port",
+        "description": "Choose the port the inverter is connected to. Do not use a TTL adapter: the inverter port is RS232.",
+        "data": {
+          "serial_port": "Port",
+          "serial_baudrate": "Baud rate",
+          "serial_parity": "Parity",
+          "serial_stopbits": "Stop bits",
+          "serial_flow_control": "Hardware flow control"
+        },
+        "data_description": {
+          "serial_port": "Choose a port from the list. If it is not there, type its path, preferably one that starts with /dev/serial/by-id: it does not change after a restart.",
+          "serial_baudrate": "2400 for most of these inverters. The exact value is in the inverter manual.",
+          "serial_parity": "Leave \"None\" unless the inverter manual says otherwise.",
+          "serial_stopbits": "Leave 1 unless the inverter manual says otherwise.",
+          "serial_flow_control": "Leave \"None\" unless the inverter manual says otherwise."
+        }
+      },
+      "reconfigure_confirm": {
+        "title": "Is this the same inverter?",
+        "description": "The serial number of this inverter is unknown, so the integration cannot check it. If another inverter is connected here, its data will be mixed with the existing history. Continue only if this is the same inverter."
       }
     },
     "error": {
-      "cannot_connect": "Failed to connect to the inverter gateway.",
       "invalid_host": "Host cannot be empty or contain spaces.",
+      "cannot_connect": "Could not connect. Check the connection settings.",
+      "dns_failed": "No device with this name was found on the network. Check the name or enter an IP address.",
+      "connect_timeout": "The gateway did not respond. Check that it is turned on and that the address is correct.",
+      "serial_requires_newer_ha": "A serial port can be used from Home Assistant 2026.5. Update Home Assistant or connect the inverter through a network gateway.",
+      "no_serial_ports": "No serial ports were found on the Home Assistant server. Plug in the adapter and open this form again, or type the port path.",
+      "serial_port_missing": "This port was not found. Check that the adapter is plugged in and the path is correct.",
+      "serial_port_busy": "Another program is using this port. Close it and try again.",
+      "serial_port_in_use": "Another inverter in this integration already uses this port. To change its settings, choose \"Reconfigure\" for that inverter.",
+      "serial_permission_denied": "Home Assistant has no permission to open this port.",
+      "serial_settings_unsupported": "The port does not support these settings. Try 2400, no parity, 1 stop bit, no flow control.",
+      "serial_settings_too_slow": "This baud rate is too low: the data would not arrive in time. Choose a higher one.",
+      "serial_url_not_supported": "Enter the path of a port on the Home Assistant server, for example /dev/ttyUSB0. Network addresses are not supported here.",
+      "invalid_serial_port": "Enter the port path, for example /dev/ttyUSB0.",
+      "invalid_baudrate": "The baud rate must be a whole number greater than zero.",
+      "no_valid_inverter_response": "The connection was opened, but the inverter did not answer correctly. Check that the inverter is turned on, the cable is plugged in and the baud rate is right.",
+      "different_inverter": "A different inverter answered here. If you want to add it, use \"Add entry\".",
+      "cannot_read_serial_number": "The inverter answered, but its serial number could not be read. Try again.",
+      "identity_migration_pending": "This inverter has an unresolved problem in \"Repairs\". Until it is fixed, only a network gateway can be used.",
       "unknown": "Unexpected error."
     },
     "abort": {
-      "already_configured": "Device is already configured.",
+      "already_configured": "This inverter is already added. To change its connection, choose \"Reconfigure\" for it.",
       "reconfigure_successful": "Re-configuration was successful"
     }
   },
@@ -146,6 +223,28 @@
     "battery_profile_current": {
       "options": {
         "do_not_change": "Do not change"
+      }
+    },
+    "connection_type": {
+      "options": {
+        "network": "Network gateway",
+        "serial": "Serial port"
+      }
+    },
+    "serial_parity": {
+      "options": {
+        "none": "None",
+        "even": "Even",
+        "odd": "Odd",
+        "mark": "Mark",
+        "space": "Space"
+      }
+    },
+    "serial_flow_control": {
+      "options": {
+        "none": "None",
+        "rtscts": "RTS/CTS",
+        "dsrdtr": "DSR/DTR"
       }
     }
   },

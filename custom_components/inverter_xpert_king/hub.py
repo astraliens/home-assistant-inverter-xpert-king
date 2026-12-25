@@ -4,19 +4,32 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from enum import Enum
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .battery_apply import ApplyResult, apply_battery_profile
-from .const import DOMAIN, TIME_SYNC_TOLERANCE_SECONDS
-from .inverter.inverterclient import InverterClient
+from .connection import ConnectionConfig, SerialConnection, display_target
+from .const import (
+    CONNECTION_TYPE_NETWORK,
+    CONNECTION_TYPE_SERIAL,
+    DOMAIN,
+    POLL_BUDGET_S,
+    TIME_SYNC_TOLERANCE_SECONDS,
+)
+from .entity_naming import slug_part
+from .inverter.inverterclient import CommFailure, InverterClient
 from .inverter.qflag import WRITABLE_LETTERS, decode_flag_status, letter_to_key
+from .inverter.transport import WriteDisposition
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +40,36 @@ _TIME_SYNC_TOLERANCE = timedelta(seconds=TIME_SYNC_TOLERANCE_SECONDS)
 # use a different length or character set.
 MIN_SERIAL_LEN = 4
 MAX_SERIAL_LEN = 32
+
+# The link cannot be opened, so the rest of the poll group cannot be sent.
+_LINK_UNAVAILABLE = frozenset({
+    CommFailure.NOT_CONNECTED,
+    CommFailure.OPEN_FAILED,
+})
+
+# No reply was received at all.
+_SILENT_FAILURES = _LINK_UNAVAILABLE | {CommFailure.TIMEOUT, CommFailure.DISCONNECTED}
+
+# How long a port stays released after a successful test if the expected reload never
+# happens.
+PORT_RELEASE_TIMEOUT_S = 60
+
+# The inverter is not considered silent after fewer unanswered requests than this.
+MIN_UNANSWERED_REQUESTS = 2
+
+# How often to log again that a serial port still does not work.
+LINK_REMINDER_INTERVAL_S = 600
+
+_LINK_REPORTS_KEY = f"{DOMAIN}_serial_links"
+
+_LINK_PROBLEMS = {
+    "missing": "is not present",
+    "busy": "is in use by another program",
+    "permission": "cannot be opened: permission denied",
+    "unsupported": "does not support the configured settings",
+    "disconnected": "was disconnected",
+    "silent": "is open, but the inverter does not answer",
+}
 
 
 def normalize_serial(raw: str | None) -> str | None:
@@ -52,7 +95,26 @@ def generate_device_key() -> str:
     return f"gen_{uuid.uuid4().hex}"
 
 
-def _poll_by_command(inverter_client: InverterClient, command_type: str, query_date: date | None = None):
+def find_entry_device(
+    registry: dr.DeviceRegistry, entry_id: str | None, inverter_id: str
+) -> dr.DeviceEntry | None:
+    """Return the device `inverter_id` of one entry of this integration."""
+    if entry_id is None:
+        return None
+    identifier = (DOMAIN, inverter_id)
+    for device in dr.async_entries_for_config_entry(registry, entry_id):
+        if identifier in device.identifiers:
+            return device
+    return None
+
+
+def _poll_by_command(
+    inverter_client: InverterClient,
+    command_type: str,
+    query_date: date | None = None,
+    deadline: float | None = None,
+    failures: list | None = None,
+):
     """Poll every command in a group individually, off the event loop.
 
     Returns the group's slice of the command table (which fields each
@@ -76,16 +138,36 @@ def _poll_by_command(inverter_client: InverterClient, command_type: str, query_d
     instead of falling back to a wall clock. The same date is attached to
     the parsed `QLD` item so the entity's `last_reset` always matches the
     day actually asked for, even if the reply arrives after midnight.
+
+    A dropped or timed-out link is opened again for the next command. A group
+    stops early if the link cannot be opened, if a late reply cannot be cleared
+    from a port that stays open, or if `deadline` passes. Commands not sent are
+    reported as neither answered nor refused.
+
+    `failures` collects the reason for each request that got no usable reply.
     """
     command_defs = inverter_client.GetCommandByType(command_type)
     results = []
+    group_over = False
     for command in command_defs:
+        args = (command,)
         if command == 'QLD':
             if query_date is None:
                 raise ValueError("QLD poll requires an explicit query_date")
-            raw = inverter_client.get_data(command, query_date.strftime('%Y%m%d'))
-        else:
-            raw = inverter_client.get_data(command)
+            args = (command, query_date.strftime('%Y%m%d'))
+        if group_over or (deadline is not None and time.monotonic() >= deadline):
+            results.append((command, False, [], set(), False))
+            continue
+        raw = inverter_client.get_data(*args, deadline=deadline)
+        if failures is not None and (
+            getattr(inverter_client, "last_write_disposition", None)
+            is not WriteDisposition.NOT_SENT
+        ):
+            failures.append(getattr(inverter_client, "last_failure", None))
+        group_over = (
+            getattr(inverter_client, "last_failure", None) in _LINK_UNAVAILABLE
+            or getattr(inverter_client, "line_unsettled", False)
+        )
         naked = raw == ["NAK"]
         ok = bool(raw) and not naked
         if ok:
@@ -362,6 +444,95 @@ def _read_amp_list(inverter_client: InverterClient, command: str) -> list[str]:
     return [item for item in raw if item]
 
 
+class LinkCheckFailure(Enum):
+    """Why a link check did not find an inverter."""
+
+    OPEN_FAILED = "open_failed"
+    NO_ANSWER = "no_answer"
+    INVALID_ANSWER = "invalid_answer"
+
+
+@dataclass(frozen=True)
+class LinkCheck:
+    """Result of checking whether an inverter answers on a connection.
+
+    `open_reason` is set only for OPEN_FAILED. It is a `TransportOpenError` reason, or
+    "closed" if the hub is already shut down. `serial` is None if the device gave no
+    usable serial number.
+    """
+
+    failure: LinkCheckFailure | None = None
+    open_reason: str | None = None
+    serial: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.failure is None
+
+
+def _is_mode_reply(client: InverterClient, reply: list[str]) -> bool:
+    modes = client.GetCommandList()['QMOD']['0']['complex_params']['params'][0]['value']
+    return len(reply) == 1 and reply[0] in modes
+
+
+def answers_mode_query(client: InverterClient, deadline: float | None = None) -> bool:
+    """True if a well-formed QMOD reply comes back. Blocking."""
+    return _is_mode_reply(client, client.get_data('QMOD', deadline=deadline))
+
+
+def check_inverter(client: InverterClient, deadline: float | None = None) -> LinkCheck:
+    """Require a valid QMOD reply, then read the serial number.
+
+    Blocking. The caller has to close the link.
+    """
+    if not client.open(deadline):
+        return LinkCheck(LinkCheckFailure.OPEN_FAILED, client.last_open_error or "other")
+
+    reply = client.get_data('QMOD', allow_open=False, deadline=deadline)
+    if client.last_failure in _SILENT_FAILURES:
+        return LinkCheck(LinkCheckFailure.NO_ANSWER)
+    if not _is_mode_reply(client, reply):
+        return LinkCheck(LinkCheckFailure.INVALID_ANSWER)
+
+    reply = client.get_data('QID', allow_open=False, deadline=deadline)
+    return LinkCheck(serial=normalize_serial(reply[0] if reply else None))
+
+
+class _LinkReport:
+    """Log a serial port problem once, then only from time to time."""
+
+    def __init__(self, target: str) -> None:
+        self._target = target
+        self._problem: str | None = None
+        self._logged_at = 0.0
+
+    def update(
+        self, problem: tuple[str, str] | None, connected: bool, answered: bool
+    ) -> None:
+        if problem is None:
+            # An open port does not mean the inverter answers again.
+            recovered = answered if self._problem == "silent" else connected
+            if recovered and self._problem is not None:
+                _LOGGER.info("Serial port %s is working again", self._target)
+                self._problem = None
+            return
+
+        reason, detail = problem
+        # An unplugged port is reported as missing on the next attempt. Keep it as the
+        # same problem so it is not logged twice.
+        if reason == "missing" and self._problem == "disconnected":
+            reason = "disconnected"
+        now = time.monotonic()
+        if reason == self._problem and now - self._logged_at < LINK_REMINDER_INTERVAL_S:
+            return
+        self._problem = reason
+        self._logged_at = now
+        _LOGGER.warning(
+            "Serial port %s %s (%s)",
+            self._target, _LINK_PROBLEMS.get(reason, "cannot be opened"), detail,
+        )
+
+
 class InverterSettingsCoordinator(DataUpdateCoordinator):
     """Polls the 'conf' command group (QPIRI, plus identity commands) on a
     shared 600-second interval.
@@ -382,6 +553,7 @@ class InverterSettingsCoordinator(DataUpdateCoordinator):
         self.hub = hub
         self.inverter = inverter
         self.absence_tracker = None
+        self._polled_once = False
         # The most recent successful poll's raw (command_defs, results), so
         # a consumer that attaches after the first refresh already ran
         # (sensor.py's own FieldAbsenceTracker) can still observe it.
@@ -398,9 +570,22 @@ class InverterSettingsCoordinator(DataUpdateCoordinator):
             return self.data
         apply_epoch = self.hub.apply_epoch
 
+        # Set before waiting for the connection lock, so the wait counts too.
+        deadline = time.monotonic() + POLL_BUDGET_S
+
         try:
             async with asyncio.timeout(30):
-                command_defs, results = await self.hub.async_poll('conf')
+                command_defs, results = await self.hub.async_poll('conf', deadline=deadline)
+                # Setup has already tried once before the first cycle.
+                if self._polled_once and getattr(self.hub, "metadata_pending", False):
+                    # If the last command got no reply, the link is closed. Reopen it
+                    # only if the device answered something in this poll.
+                    if poll_got_any_reply(results):
+                        await self.hub.async_connect(deadline)
+                    if self.hub.needs_metadata:
+                        await self.hub.async_hydrate_metadata(deadline)
+                        if not self.hub.metadata_pending:
+                            self.hub.async_update_device_registry()
         except Exception as exc:
             if _apply_overlapped_the_poll_timeout(self.hub, apply_epoch, exc):
                 # This was a timeout while an Apply started - and, on this
@@ -414,6 +599,7 @@ class InverterSettingsCoordinator(DataUpdateCoordinator):
             await self.inverter.reconnect()
             raise UpdateFailed(str(exc)) from exc
 
+        self._polled_once = True
         self.last_command_defs, self.last_results = command_defs, results
         if self.absence_tracker is not None:
             self.absence_tracker.observe(command_defs, results)
@@ -434,7 +620,15 @@ class InverterDataCoordinator(DataUpdateCoordinator):
     of the same command over the 2400-baud link.
     """
 
-    def __init__(self, hass, hub, inverter, *, require_reply_at_setup: bool = False):
+    def __init__(
+        self,
+        hass,
+        hub,
+        inverter,
+        *,
+        require_reply_at_setup: bool = False,
+        setup_deadline: float | None = None,
+    ):
         """Initialize the coordinator."""
         super().__init__(
             hass,
@@ -457,6 +651,8 @@ class InverterDataCoordinator(DataUpdateCoordinator):
         # later empty cycle stays a soft failure (reconnect next time)
         # instead of taking the integration down.
         self._require_reply_at_setup = require_reply_at_setup
+        # Limits the first poll to the time left for this setup attempt.
+        self._setup_deadline = setup_deadline
 
     async def _async_update_data(self):
         """Fetch data from API endpoint.
@@ -480,9 +676,17 @@ class InverterDataCoordinator(DataUpdateCoordinator):
         apply_epoch = self.hub.apply_epoch
         was_online = self.hub.online
 
+        # Set before waiting for the connection lock, so the wait counts too.
+        deadline = time.monotonic() + POLL_BUDGET_S
+        if self._setup_deadline is not None:
+            deadline = min(deadline, self._setup_deadline)
+            self._setup_deadline = None
+
         try:
             async with asyncio.timeout(30):
-                command_defs, results = await self.hub.async_poll('data', query_date)
+                command_defs, results = await self.hub.async_poll(
+                    'data', query_date, deadline=deadline
+                )
 
         except Exception as exc:
             if _apply_overlapped_the_poll_timeout(self.hub, apply_epoch, exc):
@@ -505,6 +709,16 @@ class InverterDataCoordinator(DataUpdateCoordinator):
             settings_coordinator = getattr(self.hub, "settings_coordinator", None)
             if settings_coordinator is not None:
                 self.hass.async_create_task(settings_coordinator.async_request_refresh())
+        elif (
+            was_online
+            and not self.hub.online
+            and getattr(self.hub, "connection_type", None) == CONNECTION_TYPE_SERIAL
+        ):
+            # Otherwise entities of the settings coordinator would look available
+            # until its next update.
+            settings_coordinator = getattr(self.hub, "settings_coordinator", None)
+            if settings_coordinator is not None:
+                settings_coordinator.async_update_listeners()
 
         self.last_command_defs, self.last_results = command_defs, results
         if self.absence_tracker is not None:
@@ -529,29 +743,42 @@ class Hub:
     def __init__(
         self,
         hass: HomeAssistant,
-        host: str,
-        port: int,
+        connection: ConnectionConfig,
         device_key: str | None = None,
         device_key_source: str | None = None,
+        *,
+        entry_id: str | None = None,
     ) -> None:
         """Init hub."""
-        self._host = host
-        self._port = port
+        self._connection = connection
         self._hass = hass
+        # None for a hub that only tests a connection.
+        self._entry_id = entry_id
         self._lock = asyncio.Lock()
-        self.inverter_client = InverterClient(host, port)
+        self.inverter_client = InverterClient.for_connection(connection)
         self._device_key_source = device_key_source
-        # Counter, not a boolean: concurrent Apply calls must not have the
-        # first one finishing clear the gate while the second is still
-        # running its own transaction.
-        self._apply_gate = 0
-        # Bumped once per Apply transaction started, never decremented - see
-        # `_apply_overlapped_the_poll_timeout` for why `_apply_gate` reaching
-        # zero again is not by itself enough to tell a coordinator "no Apply
-        # happened".
-        self._apply_epoch = 0
+        # A counter, not a flag: when several transactions need the connection to
+        # themselves, the first one to finish must not allow polling while another is
+        # still running.
+        self._exclusive_gate = 0
+        # Goes up once for each such transaction and never down. The counter above may
+        # be zero again by the time a coordinator checks it; see
+        # `_apply_overlapped_the_poll_timeout`.
+        self._exclusive_epoch = 0
+        # Set while the port is released for a reload with new settings.
+        self._release_timer = None
+        self._closed = False
+        # Set while the serial port works but the inverter does not answer.
+        self._unanswered = False
+        self._link_report: _LinkReport | None = None
+        if isinstance(connection, SerialConnection):
+            # Stored outside the hub so setup retries do not log it again.
+            reports = hass.data.setdefault(_LINK_REPORTS_KEY, {})
+            target = connection.port
+            self._link_report = reports.setdefault(target, _LinkReport(target))
         self.inverters = [
-            Inverter(device_key or host.lower(), "Inverter", self),
+            # Without a stored identity the hub is only testing a connection.
+            Inverter(device_key or slug_part(self.display_target), "Inverter", self),
         ]
         # Set by __init__.py right after construction, before any platform
         # is set up - see InverterDataCoordinator's docstring for why it is
@@ -566,14 +793,19 @@ class Hub:
         return self.inverters[0].inverter_id
 
     @property
-    def host(self) -> str:
-        """Configured TCP host (serial transport will add its own endpoint)."""
-        return self._host
+    def connection(self) -> ConnectionConfig:
+        return self._connection
 
     @property
-    def port(self) -> int:
-        """Configured TCP port."""
-        return self._port
+    def connection_type(self) -> str:
+        if isinstance(self._connection, SerialConnection):
+            return CONNECTION_TYPE_SERIAL
+        return CONNECTION_TYPE_NETWORK
+
+    @property
+    def display_target(self) -> str:
+        """Endpoint as shown to the user."""
+        return display_target(self._connection)
 
     @property
     def device_key_source(self) -> str | None:
@@ -582,30 +814,37 @@ class Hub:
 
     @property
     def online(self) -> bool:
-        """Return True while the underlying socket is connected."""
-        return self.inverter_client.connected
+        """True while the link is open and the inverter is not known to be silent."""
+        return self.inverter_client.connected and not self._unanswered
 
     @property
     def apply_pending(self) -> bool:
-        """True while a battery-profile Apply is queued or in flight.
+        """True while a transaction needs the connection to itself.
 
+        That is a battery-profile Apply or a probe of new settings, queued
+        or in flight, and the wait for the reload after a successful probe.
         Both coordinators check this before waiting on the connection
         lock, not after, so a poll never queues behind a transaction that
         can realistically take 10-25s on this link and then fail on a
         lock it no longer needs.
         """
-        return self._apply_gate > 0
+        return self._exclusive_gate > 0 or self.port_released
 
     @property
     def apply_epoch(self) -> int:
-        """Count of Apply transactions started so far, never decreasing.
+        """Count of such transactions started so far, never decreasing.
 
         A coordinator captures this before waiting on the connection lock;
-        if it has changed by the time a failure is handled, some Apply
+        if it has changed by the time a failure is handled, a transaction
         overlapped the wait even if `apply_pending` is already back to
         False.
         """
-        return self._apply_epoch
+        return self._exclusive_epoch
+
+    @property
+    def port_released(self) -> bool:
+        """True while the port is kept closed for a reload."""
+        return self._release_timer is not None
 
     async def async_run(self, func, *args):
         """Run one client call under the connection lock, off the event loop.
@@ -630,25 +869,221 @@ class Hub:
                     job.exception()
                 raise
 
-    async def async_connect(self) -> None:
+    async def _async_run_watched(self, func, *args, answered=None):
+        """Run `async_run`, then log the state of the serial port."""
+        if self._link_report is None:
+            return await self.async_run(func, *args)
+        client = self.inverter_client
+
+        def _job():
+            client.link_problem = None
+            result = func(*args)
+            return result, client.link_problem, client.connected
+
+        result, problem, connected = await self.async_run(_job)
+        self._link_report.update(
+            problem, connected, answered is not None and answered(result)
+        )
+        return result
+
+    async def async_connect(self, deadline: float | None = None) -> None:
         """Open the connection. No-op when the socket is already live."""
-        await self.async_run(self.inverter_client.connect)
+        await self._async_run_watched(self.inverter_client.open, deadline)
+
+    @property
+    def metadata_pending(self) -> bool:
+        """True while some model or firmware field has not been requested yet."""
+        return getattr(self.inverter_client, "metadata_pending", False)
+
+    @property
+    def needs_metadata(self) -> bool:
+        """True if connected and some fields have not been requested yet."""
+        return self.online and self.metadata_pending
+
+    async def async_hydrate_metadata(self, deadline: float | None = None) -> None:
+        """Read model and firmware over the open connection. Never raises."""
+        if deadline is None:
+            deadline = time.monotonic() + POLL_BUDGET_S
+        await self.async_run(self.inverter_client.hydrate_metadata, deadline)
+
+    async def async_resume_metadata(self, deadline: float) -> None:
+        """Continue an interrupted metadata read if there is time before `deadline`."""
+        if not self.metadata_pending or time.monotonic() >= deadline:
+            return
+        await self.async_connect(deadline)
+        await self.async_hydrate_metadata(deadline)
+
+    @callback
+    def registered_name(self, inverter_id: str) -> str | None:
+        """Name of this inverter in the device registry."""
+        device = find_entry_device(
+            dr.async_get(self._hass), self._entry_id, inverter_id
+        )
+        return device.name if device else None
+
+    @callback
+    def async_update_device_registry(self) -> None:
+        """Update the registry with model and firmware data read late.
+
+        Home Assistant keeps a name set by the user separately, and entity ids do not
+        change.
+        """
+        registry = dr.async_get(self._hass)
+        device = find_entry_device(registry, self._entry_id, self.hub_id)
+        if device is None:
+            return
+        info = self.inverters[0].device_info
+        registry.async_update_device(
+            device.id,
+            **{
+                key: info[key]
+                for key in ("name", "model", "hw_version", "sw_version")
+                if key in info
+            },
+        )
 
     async def async_close(self) -> None:
-        """Close the connection, e.g. on integration unload."""
-        await self.async_run(self.inverter_client.disconnect)
+        """Close the connection for good after the running call ends.
+
+        Later calls cannot reopen it, so the port is free for the next user.
+        """
+        self._closed = True
+        client = self.inverter_client
+
+        def _shut():
+            client.open_forbidden = True
+            client.disconnect()
+
+        try:
+            await self.async_run(_shut)
+        finally:
+            self._cancel_release_timer()
 
     async def async_reconnect(self) -> None:
         """Reconnect under the same lock. Never raises."""
-        await self.async_run(self.inverter_client.reconnect)
+        await self._async_run_watched(self.inverter_client.reconnect)
 
-    async def async_poll(self, command_type: str, query_date: date | None = None):
+    async def async_check_inverter(self) -> LinkCheck:
+        """Run `check_inverter` on this hub's own link."""
+
+        def _check():
+            return check_inverter(self.inverter_client, time.monotonic() + POLL_BUDGET_S)
+
+        return await self.async_run(_check)
+
+    async def async_probe_in_place(self, candidate: ConnectionConfig) -> LinkCheck:
+        """Test new settings on the port or address this hub is using.
+
+        If the test succeeds, the link stays closed until a reload closes the hub,
+        `async_resume` is called or PORT_RELEASE_TIMEOUT_S passes. If it fails, the
+        current settings are restored before returning.
+        """
+        client = self.inverter_client
+        replacement = InverterClient.for_connection(candidate)
+        started = []
+
+        def _probe():
+            started.append(True)
+            if self._closed:
+                return LinkCheck(LinkCheckFailure.OPEN_FAILED, "closed")
+            client.open_forbidden = False
+            client.disconnect()
+            result = None
+            try:
+                result = check_inverter(replacement, time.monotonic() + POLL_BUDGET_S)
+            finally:
+                # The link cannot be opened twice, so close it first.
+                replacement.disconnect()
+                if result is None or not result.ok:
+                    client.open()
+            return result
+
+        result = None
+        self._exclusive_gate += 1
+        self._exclusive_epoch += 1
+        try:
+            result = await self.async_run(_probe)
+        finally:
+            self._exclusive_gate -= 1
+            # Cancelled while waiting for the lock, so nothing was changed.
+            if started:
+                if result is not None and result.ok:
+                    self._release_port()
+                else:
+                    self.async_resume()
+        return result
+
+    @callback
+    def async_resume(self) -> None:
+        """Reopen the port after a successful test that is not followed by a reload."""
+        self._cancel_release_timer()
+        self.inverter_client.open_forbidden = self._closed
+
+    def _release_port(self) -> None:
+        if self._closed:
+            return
+        self._cancel_release_timer()
+        self.inverter_client.open_forbidden = True
+        self._release_timer = async_call_later(
+            self._hass, PORT_RELEASE_TIMEOUT_S, self._async_release_expired
+        )
+
+    @callback
+    def _async_release_expired(self, _now) -> None:
+        _LOGGER.debug("No reload followed; resuming on %s", self.display_target)
+        self.async_resume()
+
+    def _cancel_release_timer(self) -> None:
+        timer, self._release_timer = self._release_timer, None
+        if timer is not None:
+            timer()
+
+    async def async_poll(
+        self,
+        command_type: str,
+        query_date: date | None = None,
+        *,
+        deadline: float | None = None,
+    ):
         """Poll a command group, returning per-command success and parsed fields.
 
         `query_date` is only meaningful for the `data` group's `QLD`
         command; every other command ignores it.
         """
-        return await self.async_run(_poll_by_command, self.inverter_client, command_type, query_date)
+        if self._link_report is None:
+            return await self.async_run(
+                _poll_by_command, self.inverter_client, command_type, query_date, deadline
+            )
+        return await self._async_run_watched(
+            self._poll_serial,
+            command_type,
+            query_date,
+            deadline,
+            answered=lambda result: poll_got_any_reply(result[1]),
+        )
+
+    def _poll_serial(
+        self, command_type: str, query_date: date | None, deadline: float | None
+    ):
+        """Poll a group and detect an inverter that does not answer at all.
+
+        Blocking. A serial port stays open even if nothing comes from it, so it is
+        closed after a group with no reply. The client still handles late replies
+        after that.
+        """
+        client = self.inverter_client
+        failures: list = []
+        command_defs, results = _poll_by_command(
+            client, command_type, query_date, deadline, failures
+        )
+        # A damaged reply still shows that something is answering.
+        if poll_got_any_reply(results) or CommFailure.PROTOCOL in failures:
+            self._unanswered = False
+        elif failures.count(CommFailure.TIMEOUT) >= MIN_UNANSWERED_REQUESTS:
+            self._unanswered = True
+            client.note_link_problem("silent", "no reply to any request")
+            client.disconnect()
+        return command_defs, results
 
     async def async_write_flag(self, letter: str, enabled: bool) -> FlagWriteResult:
         """Set one QFLAG letter and confirm it, under the same lock as polling."""
@@ -703,12 +1138,12 @@ class Hub:
         snapshot (if any was obtained) is merged into the settings
         coordinator the same way an individual T18 write's is.
         """
-        self._apply_gate += 1
-        self._apply_epoch += 1
+        self._exclusive_gate += 1
+        self._exclusive_epoch += 1
         try:
             result = await self.async_run(apply_battery_profile, self.inverter_client, profile)
         finally:
-            self._apply_gate -= 1
+            self._exclusive_gate -= 1
         if result.final_snapshot_parsed:
             self._merge_settings_snapshot(result.final_snapshot_parsed)
         return result
@@ -720,7 +1155,7 @@ class Hub:
     async def test_connection(self) -> bool:
         """Test connectivity with inverter."""
         await self.async_connect()
-        if not self.online:
+        if not self.inverter_client.connected:
             return False
         return bool(await self.async_run(self.inverter_client.get_mode))
 
@@ -775,7 +1210,15 @@ class Inverter:
         # QMN is the model string; QGMN falls back to it when QMN is blank.
         model = client.model or client.model_general
         info["name"] = model or self.name
-        if model:
+        # Until the model is known, keep a better name that is already registered.
+        known = None
+        registered_name = getattr(self.hub, "registered_name", None)
+        if registered_name and not client.model:
+            if not model or client.identity_pending("model"):
+                known = registered_name(self._id)
+        if known and known != self.name:
+            info["name"] = known
+        elif model:
             info["model"] = model
 
         # QGMN's decoded text describes the hardware family (e.g. "AXPERT
